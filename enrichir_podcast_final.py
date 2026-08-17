@@ -1,5 +1,6 @@
 import re
 import json
+import ast
 import time
 from pathlib import Path
 from ollama import Client
@@ -88,6 +89,7 @@ def extract_transcripts(file_path):
         print(f"  ✅ {len(all_texts)} snips extraits ({len(combined)} caractères)")
         return combined
 
+
 def process_batch(file_list):
     """Traite un batch de fichiers avec gestion des erreurs."""
     for file_path in file_list:
@@ -99,6 +101,7 @@ def process_batch(file_list):
                 f.write(f"{file_path.resolve().as_posix().lower()}\n")  # ✅ Minuscules + slashes
         except Exception as e:
             print(f"    ❌ Erreur sur {file_path.name}: {e}")
+
 
 def get_untreated_files():
     """Récupère la liste des fichiers non encore traités."""
@@ -116,6 +119,7 @@ def get_untreated_files():
         if f.resolve().as_posix().lower() not in treated_files
     ]
 
+
 def detect_language(text):
     """Détecte si le texte est plutôt en français ou en anglais."""
     fr_keywords = ['le ', 'la ', 'les ', 'de ', 'des ', 'un ', 'une ', 'et ', 'est ', 'en ', 'à ']
@@ -127,8 +131,11 @@ def detect_language(text):
 
     return 'fr' if fr_count > en_count else 'en'
 
+
 def clean_apostrophes(text):
     """Remplace TOUTES les doubles apostrophes/guillemets par des simples apostrophes."""
+    if not isinstance(text, str):
+        return text
     # Remplacer les doubles apostrophes
     text = text.replace("''", "'")
     # Remplacer les guillemets autour des mots avec élisions
@@ -136,6 +143,58 @@ def clean_apostrophes(text):
     # Remplacer les guillemets simples autour des mots
     text = re.sub(r'"(\w+)"', r"'\1'", text)
     return text
+
+
+def extract_json_block(text):
+    """Extrait et normalise le premier bloc JSON trouvé dans text.
+
+    Tentatives:
+    - Supprime les fences de code Markdown
+    - Extrait du premier '{' au dernier '}'
+    - Essaye json.loads
+    - Essaye ast.literal_eval (tolérant aux quotes simples)
+    - Supprime virgules finales et retente json.loads
+    """
+    if not text or not text.strip():
+        raise ValueError("Réponse vide du modèle.")
+
+    # Supprimer fences ```json``` et ```
+    cleaned = re.sub(r'```(?:json)?', '', text, flags=re.IGNORECASE).strip()
+    cleaned = cleaned.replace('```', '')
+
+    # Retirer les préfaces comme "Voici le JSON :" ou "Output:"
+    cleaned = re.sub(r"^[^\{\n]*\{" , '{', cleaned, count=1)
+
+    # Trouver premier { et dernier }
+    start = cleaned.find('{')
+    end = cleaned.rfind('}')
+    if start == -1 or end == -1 or end < start:
+        raise ValueError("Aucun bloc JSON détecté dans la réponse.")
+
+    candidate = cleaned[start:end+1].strip()
+
+    # Première tentative: json.loads strict
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        pass
+
+    # Deuxième tentative: ast.literal_eval (tolère quotes simples)
+    try:
+        return ast.literal_eval(candidate)
+    except Exception:
+        pass
+
+    # Troisième tentative: corriger virgules finales comme '..., }' -> '... }'
+    candidate_fixed = re.sub(r',\s*([}\]])', r'\1', candidate)
+    try:
+        return json.loads(candidate_fixed)
+    except Exception:
+        pass
+
+    # Si tout échoue, lever une erreur pour logging
+    raise ValueError(f"Impossible de parser le JSON. Extrait tenté: {candidate[:1000]}...")
+
 
 def generate_content(transcripts, episode_title):
     """Génère résumés FR/EN + mots-clés avec ModèleIA."""
@@ -161,7 +220,7 @@ def generate_content(transcripts, episode_title):
     if language == 'fr':
         # Français natif → FR d'abord, puis traduction EN
         prompt = f"""
-Tu es un expert en analyse de podcasts. Je veux que tu résumes les extraits importés. Lorsque c'est pertinent, je souhaite que tu me synthétises les conseils actionnables ou bien les faits présentés. **RÈGLE ABSOLUE** : Les résumés DOIVENT faire **AU MOINS {min_length} caractères**. Si le résultat est plus court, **réécris-le en ajoutant des détails** jusqu'à atteindre cette longueur. **RÈGLE ABSOLUE** : Réponds **UNIQUEMENT** avec un objet JSON valide contenant ces 4 clés :
+Tu es un expert en analyse de podcasts. Je veux que tu résumes les extraits importés. Lorsque c'est pertinent, je souhaite que tu me synthétises les conseils actionnables ou bien les faits présent[...]
         {{
           "resume_fr": "Résumé en français (max 300 mots)",
           "resume_en": "Résumé en anglais (max 300 mots)",
@@ -212,7 +271,7 @@ Retourne UNIQUEMENT au format JSON :
     else:
         # Anglais natif → EN d'abord, puis traduction FR
         prompt = f"""
-You are an expert in podcast analysis. I want you to summarize the imported extracts. When it is relevant, I would like you to summarize for me the actionable advice or the facts presented. **ABSOLUTE RULE**: Summaries MUST be **AT LEAST {min_length} characters long**. If shorter, **rewrite it with more details** to reach this length.Here are the bullet points of an episode titled:
+You are an expert in podcast analysis. I want you to summarize the imported extracts. When it is relevant, I would like you to summarize for me the actionable advice or the facts presented. **ABSOLUTE[...]
 "{episode_title}"
 
 Bullet points:
@@ -238,9 +297,12 @@ Return ONLY in JSON format:
 """
 
     try:
+        # Paramètres pour plus de déterminisme
         response = client.generate(
-            model="llama3.2:3b",  
+            model="llama3.2:3b",
             prompt=prompt,
+            temperature=0,
+            max_tokens=2000,
         )
         response_text = response.get("response", "")
         if not response_text.strip():
@@ -250,23 +312,71 @@ Return ONLY in JSON format:
                 "mots_cles_fr": "",
                 "mots_cles_en": ""
             }
-        # Tenter de parser le JSON, sinon retourner une erreur
+
+        # Tenter d'extraire un JSON robuste depuis la réponse
         try:
-            result = json.loads(response_text)
-        except json.JSONDecodeError as e:
-            print(f"  ⚠️ JSON invalide : {e}. Réponse brute : {response_text[:200]}...")
-            return {
-                "resume_fr": f"Réponse du modèle IA invalide (JSON). Texte original: {transcripts[:200] if transcripts else ''}...",
-                "resume_en": "",
-                "mots_cles_fr": "",
-                "mots_cles_en": ""
-            }
-        # S'assurer que toutes les clés existent
+            result = extract_json_block(response_text)
+        except ValueError as e:
+            print(f"  ⚠️ JSON invalide : {e}. Réponse brute : {response_text[:500]}...")
+            # Tentative de relance stricte du modèle en demandant uniquement le JSON
+            try:
+                followup_prompt = (
+                    "Your previous output could not be parsed as JSON.\n"
+                    "Return ONLY a single valid JSON object and nothing else. Start with '{' and end with '}'.\n"
+                    "Previous response:\n" + response_text
+                )
+                followup = client.generate(
+                    model="llama3.2:3b",
+                    prompt=followup_prompt,
+                    temperature=0,
+                    max_tokens=1500,
+        ),
+                followup_text = followup.get("response", "")
+                try:
+                    result = extract_json_block(followup_text)
+                except ValueError as e2:
+                    print(f"  ⚠️ Relance échouée : {e2}. Réponse brute : {followup_text[:500]}...")
+                    return {
+                        "resume_fr": f"Réponse du modèle IA invalide (JSON). Texte original: {transcripts[:200] if transcripts else ''}...",
+                        "resume_en": "",
+                        "mots_cles_fr": "",
+                        "mots_cles_en": ""
+                    }
+            except Exception as e2:
+                print(f"  ❌ Erreur lors de la relance du modèle : {e2}")
+                return {
+                    "resume_fr": f"Réponse du modèle IA invalide (JSON). Texte original: {transcripts[:200] if transcripts else ''}...",
+                    "resume_en": "",
+                    "mots_cles_fr": "",
+                    "mots_cles_en": ""
+                }
+
+        # Normaliser les types retournés
+        # Assurer que mots_cles_* sont des listes
+        mots_fr = result.get("mots_cles_fr", [])
+        mots_en = result.get("mots_cles_en", [])
+        if isinstance(mots_fr, str):
+            mots_fr = [s.strip() for s in mots_fr.split(',') if s.strip()]
+        if isinstance(mots_en, str):
+            mots_en = [s.strip() for s in mots_en.split(',') if s.strip()]
+        if not isinstance(mots_fr, list):
+            mots_fr = list(mots_fr) if mots_fr is not None else []
+        if not isinstance(mots_en, list):
+            mots_en = list(mots_en) if mots_en is not None else []
+
+        # Nettoyage typographique final
+        resume_fr = result.get("resume_fr", "")
+        resume_en = result.get("resume_en", "")
+        if resume_fr:
+            resume_fr = clean_apostrophes(resume_fr)
+        if resume_en:
+            resume_en = clean_apostrophes(resume_en)
+
         return {
-            "resume_fr": result.get("resume_fr", ""),
-            "resume_en": result.get("resume_en", ""),
-            "mots_cles_fr": result.get("mots_cles_fr", ""),
-            "mots_cles_en": result.get("mots_cles_en", "")
+            "resume_fr": resume_fr,
+            "resume_en": resume_en,
+            "mots_cles_fr": mots_fr,
+            "mots_cles_en": mots_en
         }
     except Exception as e:
         print(f"  ❌ Erreur ModèleIA : {e}")
@@ -276,6 +386,7 @@ Return ONLY in JSON format:
             "mots_cles_fr": "",
             "mots_cles_en": ""
         }
+
 
 def format_yaml_string(text):
     if text is None:  # ✅ Gère le cas où text = None
@@ -288,6 +399,7 @@ def format_yaml_string(text):
     # Remplacer les sauts de ligne par \n + indentation
     lines = text.split('\n')
     return f"|\n  " + "\n  ".join(line.strip() for line in lines if line.strip())
+
 
 def update_markdown_file(file_path):
     """Met à jour le fichier avec résumés et mots-clés (format YAML valide)."""
@@ -308,7 +420,7 @@ def update_markdown_file(file_path):
         body = content
 
     # Extraire le titre de l'épisode
-    episode_title_match = re.search(r'episode_title:\s*[\'"](.*?)[\'"]', frontmatter)
+    episode_title_match = re.search(r'episode_title:\s*[\'\"](.*?)[\'\"]', frontmatter)
     episode_title = episode_title_match.group(1) if episode_title_match else "Titre inconnu"
 
     # Extraire les transcripts
@@ -511,12 +623,4 @@ if __name__ == "__main__":
         # Traiter par batches
         for i in range(0, len(files_to_treat), BATCH_SIZE):
             batch = files_to_treat[i:i+BATCH_SIZE]
-            print(f"\n{'='*50}\n📦 Batch {i//BATCH_SIZE + 1}/{len(files_to_treat)//BATCH_SIZE + 1} : {len(batch)} fichiers")
-            process_batch(batch)
-            if i + BATCH_SIZE < len(files_to_treat):
-                print(f"\n⏳ Pause de 5 secondes avant le prochain batch...")
-                time.sleep(5)
-
-    elapsed_minutes = (time.time() - start_time) / 60
-    print(f"\n⏱️  Temps total : {elapsed_minutes:.2f} minutes")
-    print("\n🎉 Tous les podcasts sélectionnés ont été traités !")
+            print(f"\n{'='
